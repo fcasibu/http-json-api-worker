@@ -18,10 +18,11 @@ import (
 )
 
 const MAX_QUEUE_SIZE = 4
-const MAX_LOG_SIZE = 10
 
-var QueueFullError = errors.New("Queue is full")
-var OversizedRequestError = errors.New("Oversized request")
+var (
+	ErrorQueueFull   = errors.New("queue is full")
+	ErrorNoValidLogs = errors.New("no valid logs")
+)
 
 var (
 	queue = make(chan *Job, MAX_QUEUE_SIZE)
@@ -34,43 +35,56 @@ func enqueue(job *Job) error {
 	case queue <- job:
 		return nil
 	default:
-		return QueueFullError
+		return ErrorQueueFull
+	}
+}
+
+func processJob(job *Job) {
+	defer job.cancel()
+
+	mu.Lock()
+
+	if job.Status == Canceled || job.ctx.Err() != nil {
+		job.Status = Canceled
+		mu.Unlock()
+		return
+	}
+
+	job.Status = Running
+	mu.Unlock()
+
+	result, err := processLogs(job.ctx, job.logLines)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	switch {
+	case job.Status == Canceled || job.ctx.Err() != nil:
+		job.Status = Canceled
+
+	case err != nil:
+		job.Status = Failed
+		job.Error = err.Error()
+
+	default:
+		job.Status = Success
+		job.Result = result
 	}
 }
 
 func processQueue(ctx context.Context) {
 	for {
+		if ctx.Err() != nil {
+			return
+		}
+
 		select {
 		case job, ok := <-queue:
 			if !ok {
 				return
 			}
 
-			mu.Lock()
-			if job.Status == Canceled {
-				mu.Unlock()
-				continue
-			}
-
-			job.Status = Running
-			mu.Unlock()
-
-			result := processLogs(ctx, job.logLines)
-
-			if result == nil {
-				continue
-			}
-
-			mu.Lock()
-
-			if job.Status == Canceled {
-				mu.Unlock()
-				continue
-			}
-
-			job.Status = Success
-			job.Result = result
-			mu.Unlock()
+			processJob(job)
 
 		case <-ctx.Done():
 			return
@@ -97,90 +111,110 @@ var statusName = map[Status]string{
 }
 
 func (s Status) MarshalJSON() ([]byte, error) {
-	return json.Marshal(s)
+	return json.Marshal(statusName[s])
 }
 
-// TODO(fcasibu): job context
 type Job struct {
 	ID     string         `json:"id"`
 	Status Status         `json:"status"`
 	Result *ProcessedLogs `json:"result,omitempty"`
+	Error  string         `json:"error,omitempty"`
 
 	logLines []string
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 type ProcessedLogs struct {
-	LogLevelCount      map[string]uint16 `json:"counts_by_level"`
-	MalformedLines     uint16            `json:"malformed_lines"`
-	MostFrequentErrors []string          `json:"most_frequent_errors"`
+	LogLevelCount      map[string]int `json:"counts_by_level"`
+	MalformedLines     int            `json:"malformed_lines"`
+	MostFrequentErrors []string       `json:"most_frequent_errors"`
 }
 
-func processLogs(ctx context.Context, lines []string) *ProcessedLogs {
+func processLogs(ctx context.Context, lines []string) (*ProcessedLogs, error) {
 	processed := ProcessedLogs{
-		LogLevelCount:  map[string]uint16{},
+		LogLevelCount:  map[string]int{},
 		MalformedLines: 0,
 	}
 
-	frequentErrors := map[string]uint16{}
+	frequentErrors := map[string]int{}
 
 	for _, line := range lines {
-		select {
-		case <-ctx.Done():
-			return nil
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		level, rest, found := strings.Cut(line, " ")
+		if !found {
+			processed.MalformedLines++
+			continue
+		}
+
+		switch level {
+		case "ERROR":
+			frequentErrors[rest]++
+			processed.LogLevelCount[level]++
+
+		case "WARN", "DEBUG", "INFO":
+			processed.LogLevelCount[level]++
 
 		default:
-			level, rest, found := strings.Cut(line, " ")
-			if !found {
-				processed.MalformedLines += 1
-				continue
-			}
-
-			switch level {
-			case "ERROR":
-				frequentErrors[rest] += 1
-				processed.LogLevelCount[level] += 1
-			case "WARN", "DEBUG", "INFO":
-				processed.LogLevelCount[level] += 1
-
-			default:
-				processed.MalformedLines += 1
-			}
+			processed.MalformedLines++
 		}
 	}
 
-	time.Sleep(rand.N(5 * time.Second))
+	if len(processed.LogLevelCount) == 0 {
+		return nil, ErrorNoValidLogs
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+
+	case <-time.After(rand.N(20 * time.Second)):
+	}
+
 	sortedFrequentErrors := slices.Collect(maps.Keys(frequentErrors))
 	slices.SortFunc(sortedFrequentErrors, func(a, b string) int {
-		return cmp.Compare(frequentErrors[b], frequentErrors[a])
+		if c := cmp.Compare(frequentErrors[b], frequentErrors[a]); c != 0 {
+			return c
+		}
+
+		return cmp.Compare(a, b)
 	})
 	processed.MostFrequentErrors = sortedFrequentErrors[:min(5, len(sortedFrequentErrors))]
 
-	return &processed
+	return &processed, nil
 }
 
 func decodeBody(body io.ReadCloser) ([]string, error) {
-	decoder := json.NewDecoder(body)
-	var logLines []string
-	err := decoder.Decode(&logLines)
-
+	data, err := io.ReadAll(body)
 	if err != nil {
 		return nil, err
 	}
-
-	if len(logLines) >= MAX_LOG_SIZE {
-		return nil, OversizedRequestError
+	var logLines []string
+	if err := json.Unmarshal(data, &logLines); err != nil {
+		return nil, err
 	}
 
 	return logLines, nil
 }
 
-func main() {
-	fmt.Println("Hello, World!")
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 
-	// TODO(fcasibu): DELETE route, waitgroup, cancel context
-	ctx, _ := context.WithCancel(context.Background())
+	if err := json.NewEncoder(w).Encode(data); err != nil {
+		log.Println("Failed to encode response:", err)
+	}
+}
+
+func run() error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	http.HandleFunc("POST /jobs", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		logLines, err := decodeBody(r.Body)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -189,16 +223,21 @@ func main() {
 
 		mu.Lock()
 		id := len(jobs)
+
+		jobCtx, jobCancel := context.WithCancel(ctx)
 		job := &Job{
 			ID:     fmt.Sprintf("job-%d", id),
 			Status: Queued,
 
 			logLines: logLines,
+			ctx:      jobCtx,
+			cancel:   jobCancel,
 		}
 
 		jobs[job.ID] = job
 
 		if err := enqueue(job); err != nil {
+			job.cancel()
 			delete(jobs, job.ID)
 			mu.Unlock()
 
@@ -208,8 +247,7 @@ func main() {
 
 		mu.Unlock()
 
-		w.WriteHeader(http.StatusAccepted)
-		json.NewEncoder(w).Encode(map[string]string{"id": job.ID})
+		writeJSON(w, http.StatusAccepted, map[string]string{"id": job.ID})
 	})
 
 	http.HandleFunc("GET /jobs", func(w http.ResponseWriter, r *http.Request) {
@@ -221,8 +259,7 @@ func main() {
 		}
 		mu.Unlock()
 
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(response)
+		writeJSON(w, http.StatusOK, response)
 	})
 
 	http.HandleFunc("GET /jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -242,13 +279,44 @@ func main() {
 		jobSnapshot := *jobs[jobId]
 		mu.Unlock()
 
-		w.WriteHeader(http.StatusOK)
-		json.NewEncoder(w).Encode(jobSnapshot)
+		writeJSON(w, http.StatusOK, jobSnapshot)
+	})
+
+	http.HandleFunc("DELETE /jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		jobId := r.PathValue("id")
+		if jobId == "" {
+			http.Error(w, "Missing job ID", http.StatusBadRequest)
+			return
+		}
+
+		mu.Lock()
+		job := jobs[jobId]
+		if job == nil {
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		switch job.Status {
+		case Queued, Running:
+			job.Status = Canceled
+			job.cancel()
+		}
+		mu.Unlock()
+
+		writeJSON(w, http.StatusOK, map[string]string{"id": job.ID})
 	})
 
 	for range 2 {
 		go processQueue(ctx)
 	}
 
-	log.Fatal(http.ListenAndServe(":8080", nil))
+	log.Println("Server starting at localhost:8080")
+	return http.ListenAndServe(":8080", nil)
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
 }
